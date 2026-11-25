@@ -162,16 +162,43 @@ void MainWindow::setupUI() {
     updateDirectoryLabel();
     
     // 自动更新组
-    QGroupBox *autoUpdateGroup = new QGroupBox("自动更新设置", this);
+    QGroupBox *autoUpdateGroup = new QGroupBox("自动更新与壁纸来源设置", this);
     QVBoxLayout *autoUpdateLayout = new QVBoxLayout(autoUpdateGroup);
+
+    // 壁纸来源（国家/地区）下拉，与自动更新设置同一分组，水平放置、靠左，右侧留白
+    QHBoxLayout *settingLayout = new QHBoxLayout();
+    QLabel *marketLabel = new QLabel("壁纸来源:", this);
+    settingLayout->addWidget(marketLabel);
+
+    m_marketComboBox = new QComboBox(this);
+    // (显示名, 市场码)。仅 zh-CN 走旧接口，其余走新接口。
+    struct MarketItem { const char* name; const char* code; };
+    static const MarketItem kMarkets[] = {
+        {"中国", "zh-CN"}, {"美国", "en-US"}, {"日本", "ja-JP"},
+        {"英国", "en-GB"}, {"法国", "fr-FR"}, {"德国", "de-DE"},
+        {"西班牙", "es-ES"}, {"墨西哥", "es-MX"}, {"巴西", "pt-BR"},
+        {"葡萄牙", "pt-PT"}, {"意大利", "it-IT"}, {"俄罗斯", "ru-RU"},
+        {"韩国", "ko-KR"}, {"澳大利亚", "en-AU"}, {"加拿大", "en-CA"},
+        {"印度", "en-IN"},{"香港","zh-HK"},{"台湾","zh-TW"},
+    };
+    int defaultIdx = 0;
+    for (int i = 0; i < int(sizeof(kMarkets)/sizeof(MarketItem)); ++i) {
+        m_marketComboBox->addItem(QString::fromUtf8(kMarkets[i].name), QString(kMarkets[i].code));
+        if (QString(kMarkets[i].code) == m_wallpaperSetter->market()) {
+            defaultIdx = i;
+        }
+    }
+    m_marketComboBox->setCurrentIndex(defaultIdx);
+    settingLayout->addWidget(m_marketComboBox);
+    settingLayout->addSpacing(60);
     
     m_autoUpdateCheckBox = new QCheckBox("启用自动更新", this);
     connect(m_autoUpdateCheckBox, &QCheckBox::toggled, this, &MainWindow::toggleAutoUpdate);
-    autoUpdateLayout->addWidget(m_autoUpdateCheckBox);
+    connect(m_marketComboBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onMarketChanged);
+    settingLayout->addWidget(m_autoUpdateCheckBox);
     
-    QHBoxLayout *intervalLayout = new QHBoxLayout();
     QLabel *intervalLabel = new QLabel("更新间隔:", this);
-    intervalLayout->addWidget(intervalLabel);
+    settingLayout->addWidget(intervalLabel);
     
     m_updateIntervalSpinBox = new QSpinBox(this);
     m_updateIntervalSpinBox->setRange(1, 24);
@@ -184,16 +211,16 @@ void MainWindow::setupUI() {
         }
         saveSettings();
     });
-    intervalLayout->addWidget(m_updateIntervalSpinBox);
-    intervalLayout->addStretch();
+    settingLayout->addWidget(m_updateIntervalSpinBox);
+    settingLayout->addStretch();
     
-    autoUpdateLayout->addLayout(intervalLayout);
+    autoUpdateLayout->addLayout(settingLayout);
     mainLayout->addWidget(autoUpdateGroup);
     
     mainLayout->addStretch();
     
     // 关于信息
-    QLabel *aboutLabel = new QLabel("Bing每日壁纸自动更新工具 v1.1", this);
+    QLabel *aboutLabel = new QLabel("Bing每日壁纸 v1.2.1", this);
     aboutLabel->setAlignment(Qt::AlignCenter);
     aboutLabel->setStyleSheet("QLabel { color: #888; font-size: 10px; margin-top: 10px; }");
     mainLayout->addWidget(aboutLabel);
@@ -350,6 +377,7 @@ void MainWindow::saveSettings() {
     QSettings settings("BingWallpaper", "Settings");
     settings.setValue("autoUpdate", m_isAutoUpdateEnabled);
     settings.setValue("updateInterval", m_updateIntervalHours);
+    settings.setValue("market", m_marketComboBox->currentData().toString());
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
@@ -489,6 +517,18 @@ void MainWindow::updateWallpaperPreview() {
     } else {
         m_wallpaperPreviewLabel->setText("⚠️ 无法加载壁纸图片");
     }
+}
+
+void MainWindow::onMarketChanged(int index) {
+    Q_UNUSED(index);
+    QString code = m_marketComboBox->currentData().toString();
+    m_wallpaperSetter->setMarket(code);
+
+    QSettings settings("BingWallpaper", "Settings");
+    settings.setValue("market", code);
+
+    // 切换来源后立即按新市场拉取一张
+    updateWallpaper();
 }
 
 void MainWindow::toggleAutoUpdate(bool enabled) {

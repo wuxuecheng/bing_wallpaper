@@ -9,6 +9,7 @@
 #include <QPushButton>
 #include <QCheckBox>
 #include <QSpinBox>
+#include <QComboBox>
 #include <QProgressBar>
 #include "BingWallpaperSetter.h"
 
@@ -31,6 +32,7 @@ private slots:
     void changeWallpaperDirectory();
     void resetWallpaperDirectory();
     void toggleAutoUpdate(bool enabled);
+    void onMarketChanged(int index);
     void onDownloadStarted();
     void onDownloadProgress(int percentage);
     void onDownloadFinished(bool success, const QString &message, int offset);
@@ -63,6 +65,7 @@ private:
     QPushButton *m_openFolderButton;
     QPushButton *m_changeDirectoryButton;
     QPushButton *m_resetDirectoryButton;
+    QComboBox *m_marketComboBox;
     QCheckBox *m_autoUpdateCheckBox;
     QSpinBox *m_updateIntervalSpinBox;
     QProgressBar *m_progressBar;

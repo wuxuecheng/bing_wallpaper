@@ -90,7 +90,7 @@ create_deb_package() {
     SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
     PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
     PKG_NAME="bing-wallpaper-setter"
-    PKG_VERSION="1.1.0"
+    PKG_VERSION="1.2.1"
     PKG_ARCH="amd64"
     PKG_DIR="${PROJECT_ROOT}/dist/package/${PKG_NAME}_${PKG_VERSION}_${PKG_ARCH}"
     
@@ -106,7 +106,7 @@ create_deb_package() {
     mkdir -p "${PKG_DIR}/DEBIAN"
     
     # 复制可执行文件
-    cp "${PROJECT_ROOT}/build/bin/BingWallpaperSetter" "${PKG_DIR}/usr/local/bin/"
+    cp -r "${PROJECT_ROOT}/build/bin/BingWallpaperSetter" "${PKG_DIR}/usr/local/bin/"
     chmod +x "${PKG_DIR}/usr/local/bin/BingWallpaperSetter"
     
     # 复制desktop文件
