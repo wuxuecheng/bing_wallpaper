@@ -6,17 +6,18 @@
 #include <QDebug>
 #include <QFileInfo>
 #include <QSettings>
-#include <QRegExp>
+#include <QRegularExpression>
 
 BingWallpaperSetter::BingWallpaperSetter(QObject *parent)
     : QObject(parent)
     , m_networkManager(new QNetworkAccessManager(this))
-    , m_bingApiUrl("https://www.bing.com/HPImageArchive.aspx?format=js&idx=%1&n=1&mkt=%2")
-    , m_bingApiUrlIntl("https://services.bingapis.com/ge-apps/api/v2/bwc/hpimages?mkt=%1")
+    , m_apiUrl("https://www.bing.com/hp/api/model?mkt=%1")
     , m_currentReply(nullptr)
     , m_isCustomDirectory(false)
     , m_currentOffset(0)
     , m_market("zh-CN")
+    , m_pastLimit(6)      // 默认：MediaContents 含当天 + 过去 6 天
+    , m_futureLimit(-7)   // 默认：PreloadMediaContents 含未来 7 天
 {
     loadSettings();
     setupWallpaperDirectory();
@@ -35,8 +36,9 @@ void BingWallpaperSetter::setMarket(const QString &market) {
     }
     m_market = market;
     // 切换市场后，旧市场缓存与偏移全部作废
-    m_imageList = QJsonArray();
-    m_marketCache.clear();
+    m_mediaList   = QJsonArray();
+    m_preloadList = QJsonArray();
+    m_cacheMarket.clear();
     m_currentOffset = 0;
     qDebug() << "壁纸市场切换为:" << m_market;
 }
@@ -45,9 +47,12 @@ QString BingWallpaperSetter::market() const {
     return m_market;
 }
 
-bool BingWallpaperSetter::useLegacyApi() const {
-    // 只有 zh-CN 走旧接口，其余全部走新接口
-    return m_market == "zh-CN";
+int BingWallpaperSetter::pastLimit() const {
+    return m_pastLimit;
+}
+
+int BingWallpaperSetter::futureLimit() const {
+    return m_futureLimit;
 }
 
 void BingWallpaperSetter::applyBrowserHeaders(QNetworkRequest &request) const {
@@ -62,11 +67,9 @@ void BingWallpaperSetter::applyBrowserHeaders(QNetworkRequest &request) const {
 void BingWallpaperSetter::setupWallpaperDirectory() {
     QString picturesPath = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
     m_defaultWallpaperDir = picturesPath + "/BingWallpapers";
-
     if (m_wallpaperDir.isEmpty()) {
         m_wallpaperDir = m_defaultWallpaperDir;
     }
-
     QDir dir;
     if (!dir.exists(m_wallpaperDir)) {
         dir.mkpath(m_wallpaperDir);
@@ -77,13 +80,11 @@ void BingWallpaperSetter::setupWallpaperDirectory() {
 void BingWallpaperSetter::loadSettings() {
     QSettings settings("BingWallpaper", "Settings");
     QString customDir = settings.value("wallpaperDirectory", "").toString();
-
     if (!customDir.isEmpty() && QDir(customDir).exists()) {
         m_wallpaperDir = customDir;
         m_isCustomDirectory = true;
         qDebug() << "加载自定义壁纸目录:" << m_wallpaperDir;
     }
-
     QString savedMarket = settings.value("market", "zh-CN").toString();
     if (!savedMarket.isEmpty()) {
         m_market = savedMarket;
@@ -105,15 +106,12 @@ void BingWallpaperSetter::setWallpaperDirectory(const QString &directory) {
         qDebug() << "无效的目录:" << directory;
         return;
     }
-
     m_wallpaperDir = directory;
     m_isCustomDirectory = (directory != m_defaultWallpaperDir);
-
     QDir dir;
     if (!dir.exists(m_wallpaperDir)) {
         dir.mkpath(m_wallpaperDir);
     }
-
     saveSettings();
     qDebug() << "壁纸目录已设置为:" << m_wallpaperDir;
 }
@@ -123,98 +121,146 @@ bool BingWallpaperSetter::isCustomDirectory() const {
 }
 
 // ===================== 主流程 =====================
+// 带符号的时间轴偏移：
+//   offset == 0   当天（来自 MediaContents）
+//   offset  > 0   向过去翻（来自 MediaContents，越大越早）
+//   offset  < 0   向未来翻（来自 PreloadMediaContents，越小越晚，最多 -7）
+// 界面按钮：上一张(按钮=-1) => 过去方向(offset+1)
+//           下一张(按钮= 1) => 未来方向(offset-1)
 void BingWallpaperSetter::downloadAndSetWallpaper(int button) {
     emit downloadStarted();
     qDebug() << "正在获取Bing壁纸信息... Market:" << m_market;
 
-    // 调整偏移：button==-1 更早(下一天), button==1 更新(上一天)
     if (button == -1) {
-        m_currentOffset += 1;
+        m_currentOffset += 1;      // 上一张：更早
     } else if (button == 1) {
-        m_currentOffset -= 1;
+        m_currentOffset -= 1;      // 下一张：更晚（未来）
     } else {
-        m_currentOffset = 0;
-    }
-    if (m_currentOffset < 0) {
-        m_currentOffset = 0;
-    } else if (m_currentOffset > 7) {
-        m_currentOffset = 7;   // 新旧接口最多都支持 0~7
+        m_currentOffset = 0;       // 立即更新：回到当天
     }
 
-    QNetworkRequest request;
+    // 钳制：先按默认边界，缓存加载后会被真实边界覆盖
+    if (m_currentOffset > m_pastLimit)   m_currentOffset = m_pastLimit;
+    if (m_currentOffset < m_futureLimit) m_currentOffset = m_futureLimit;
 
-    if (useLegacyApi()) {
-        // 旧接口：每次返回 1 张，靠 idx 控制是哪一天
-        QString url = m_bingApiUrl.arg(QString::number(m_currentOffset)).arg(m_market);
-        qDebug() << "请求URL(旧接口):" << url;
+    // 已缓存当前市场列表则本地直接切换，否则拉取一次统一接口
+    if (m_cacheMarket == m_market && !m_mediaList.isEmpty()) {
+        qDebug() << "使用已缓存的壁纸列表, offset:" << m_currentOffset;
+        selectFromCache();
+    } else {
+        QNetworkRequest request;
+        QString url = m_apiUrl.arg(m_market);
+        qDebug() << "请求URL(统一接口):" << url;
         request.setUrl(QUrl(url));
         applyBrowserHeaders(request);
-
         m_currentReply = m_networkManager->get(request);
-        connect(m_currentReply, &QNetworkReply::finished, this, &BingWallpaperSetter::onApiReplyFinished);
-    } else {
-        // 新接口：已缓存当前市场列表则本地直接切换，否则拉取
-        if (m_marketCache == m_market && !m_imageList.isEmpty()) {
-            qDebug() << "使用已缓存的壁纸列表, index:" << m_currentOffset;
-            selectFromCache();
-        } else {
-            QString url = m_bingApiUrlIntl.arg(m_market);
-            qDebug() << "请求URL(新接口):" << url;
-            request.setUrl(QUrl(url));
-            applyBrowserHeaders(request);
-
-            m_currentReply = m_networkManager->get(request);
-            connect(m_currentReply, &QNetworkReply::finished, this, &BingWallpaperSetter::onApiReplyFinished);
-        }
+        connect(m_currentReply, &QNetworkReply::finished,
+                this, &BingWallpaperSetter::onApiReplyFinished);
     }
 }
 
-// 从已缓存的新接口列表按 offset 选图（上一张/下一张本地切换）
+// 当天日期字符串 yyyyMMdd
+QString BingWallpaperSetter::todayString() {
+    return QDate::currentDate().toString("yyyyMMdd");
+}
+
+// 在列表中按 Ssd 查找指定日期，返回下标；未找到返回 -1
+int BingWallpaperSetter::indexOfDate(const QJsonArray &list, const QString &ssd) {
+    for (int i = 0; i < list.size(); ++i) {
+        if (list[i].toObject()["Ssd"].toString() == ssd) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// 由列表条目构造 4K(UHD) 下载直链
+QString BingWallpaperSetter::buildUhdUrl(const QJsonObject &entry) {
+    // 首选：Name + Market + Hash 拼出确定的 UHD 直链（实测可下载 3840x2160）
+    QString name   = entry["Name"].toString();
+    QString market = entry["Market"].toString();
+    QString hash   = entry["Hash"].toString();
+    if (!name.isEmpty() && !market.isEmpty() && !hash.isEmpty()) {
+        return QString("https://www.bing.com/th?id=OHR.%1_%2%3_UHD.jpg")
+                   .arg(name).arg(market).arg(hash);
+    }
+    // 兜底：用 Image.Wallpaper（相对路径）或 Image.Url，把分辨率替换为 UHD
+    QJsonObject img = entry["ImageContent"].toObject()["Image"].toObject();
+    QString wp = img["Wallpaper"].toString();
+    if (wp.startsWith("/")) {
+        wp = "https://www.bing.com" + wp;
+    }
+    if (wp.isEmpty()) {
+        wp = img["Url"].toString();
+    }
+    wp.replace(QRegularExpression("\\d+x\\d+(\\.\\w+)?"), "UHD.jpg");
+    return wp;
+}
+
+// 从已缓存列表按 offset 选图：按目标日期的 Ssd 匹配
 void BingWallpaperSetter::selectFromCache() {
-    if (m_imageList.isEmpty()) {
+    if (m_mediaList.isEmpty()) {
         emit downloadFinished(false, "壁纸列表为空", m_currentOffset);
         return;
     }
 
-    int maxIndex = m_imageList.size() - 1;
-    if (m_currentOffset < 0) m_currentOffset = 0;
-    if (m_currentOffset > maxIndex) m_currentOffset = maxIndex;
+    // 目标日期 = 当天 + offset（offset 为负即未来，为正即过去）
+    QDate target = QDate::currentDate().addDays(-m_currentOffset);  // +offset=过去(更早), -offset=未来(更晚)
+    QString ssd  = target.toString("yyyyMMdd");
 
-    QJsonObject imageInfo = m_imageList[m_currentOffset].toObject();
-    QString imageUrl = imageInfo["urlbase"].toString();   // 已是完整 UHD 地址
-    QString imageDate = imageInfo["startdate"].toString();
-    QString imageCopyright = imageInfo["title"].toString();
-    QString imageTitle = imageInfo["headline"].toString();
+    const QJsonArray *list = nullptr;
+    int idx = -1;
+    if (m_currentOffset >= 0) {
+        // 当天及以前：MediaContents
+        list = &m_mediaList;
+        idx  = indexOfDate(m_mediaList, ssd);
+        if (idx < 0) {
+            idx = m_currentOffset;                 // 兜底：按下标
+            if (idx >= m_mediaList.size()) idx = m_mediaList.size() - 1;
+        }
+    } else {
+        // 未来：PreloadMediaContents
+        list = &m_preloadList;
+        idx  = indexOfDate(m_preloadList, ssd);
+        if (idx < 0) {
+            // 未来列表可能未按同一基准排序，退化为按下标（-offset 距今天数）
+            int daysAhead = -m_currentOffset;      // 1..7
+            int guess = m_preloadList.size() - daysAhead; // 假定按日期降序：最远在前
+            if (guess < 0) guess = 0;
+            if (guess >= m_preloadList.size()) guess = m_preloadList.size() - 1;
+            idx = guess;
+        }
+    }
 
-    if (imageUrl.isEmpty()) {
-        emit downloadFinished(false, "缓存项缺少 urlbase", m_currentOffset);
+    if (!list || idx < 0 || idx >= list->size()) {
+        emit downloadFinished(false, "未找到对应日期的壁纸", m_currentOffset);
         return;
     }
 
-    qDebug() << "壁纸标题:" << imageInfo["title"].toString();
-    downloadImage(imageUrl, imageDate, imageTitle, imageCopyright);
+    QJsonObject entry = (*list)[idx].toObject();
+    QJsonObject ic    = entry["ImageContent"].toObject();
+
+    QString imageUrl = buildUhdUrl(entry);
+    QString imageDate = entry["Ssd"].toString();
+    QString imageHeadline = ic["Headline"].toString();   // Headline
+    QString imageTitle    = ic["Title"].toString();      // Title
+    QString imageCopyright = ic["Copyright"].toString();
+
+    if (imageUrl.isEmpty()) {
+        emit downloadFinished(false, "缓存项缺少下载地址", m_currentOffset);
+        return;
+    }
+
+    qDebug() << "命中日期:" << imageDate << "Headline:" << imageHeadline << "Title:" << imageTitle;
+    // 文件名用 Headline（更适合做文件名），版权单独清洗
+    downloadImage(imageUrl, imageDate, imageHeadline, imageTitle);
+    Q_UNUSED(imageTitle);
 }
 
 QString BingWallpaperSetter::sanitizeFileNamePart(const QString &text) {
-
     QStringList cr = text.split('(');
     QString imageCopyright = cr[0].replace(QChar(0xFF0C), '_').remove(' ');
     return imageCopyright;
-
-    /*QString s = text;
-    s.remove(QChar(0xA9));               // copyright sign
-    s.remove(QChar(0xFF0C));             // fullwidth comma
-    s.replace('/', '_');
-    s.replace('\\', '_');
-    s.replace(':', '_');
-    s.replace('*', '_');
-    s.replace('?', '_');
-    s.replace('"', '_');
-    s.replace('<', '_');
-    s.replace('>', '_');
-    s.replace('|', '_');
-    s.replace(' ', '_');
-    return s;*/
 }
 
 // ===================== API 响应 =====================
@@ -241,36 +287,35 @@ void BingWallpaperSetter::onApiReplyFinished() {
     }
 
     QJsonObject obj = doc.object();
-    QJsonArray images = obj["images"].toArray();
+    QJsonArray media   = obj["MediaContents"].toArray();
+    QJsonArray preload = obj["PreloadMediaContents"].toArray();
 
-    if (images.isEmpty()) {
-        emit downloadFinished(false, "未找到壁纸信息", m_currentOffset);
+    if (media.isEmpty()) {
+        emit downloadFinished(false, "未找到壁纸信息(MediaContents为空)", m_currentOffset);
         return;
     }
 
-    if (useLegacyApi()) {
-        // 旧接口：images[0]，url 为相对路径，需拼前缀并替换分辨率为 UHD
-        QJsonObject imageInfo = images[0].toObject();
-        QString imageUrl = "https://www.bing.com" + imageInfo["url"].toString();
-        imageUrl.replace(QRegExp("\\d+x\\d+"), "UHD");
-        QString imageDate = imageInfo["startdate"].toString();
-        QString imageCopyright = imageInfo["copyright"].toString();
-        QString imageTitle = imageInfo["title"].toString();
+    // 缓存两个列表并记录所属市场
+    m_mediaList   = media;
+    m_preloadList = preload;
+    m_cacheMarket = m_market;
 
-        qDebug() << "壁纸标题:" << imageInfo["title"].toString();
-        qDebug() << "下载链接(4K):" << imageUrl;
-        downloadImage(imageUrl, imageDate, imageTitle, imageCopyright);
-    } else {
-        // 新接口：缓存整个列表，再按当前 offset 选图
-        m_imageList = images;
-        m_marketCache = m_market;
-        qDebug() << "已缓存新接口壁纸数量:" << m_imageList.size();
-        selectFromCache();
-    }
+    // 用真实数据刷新可翻范围
+    m_pastLimit   = m_mediaList.size() - 1;   // index0=当天，其余为过去
+    m_futureLimit = -qMax(1, m_preloadList.size()); // 未来天数
+    // 刷新后再次钳制当前 offset
+    if (m_currentOffset > m_pastLimit)   m_currentOffset = m_pastLimit;
+    if (m_currentOffset < m_futureLimit) m_currentOffset = m_futureLimit;
+
+    qDebug() << "已缓存统一接口壁纸: 当天及以前" << m_mediaList.size()
+             << "张, 未来" << m_preloadList.size() << "张";
+
+    selectFromCache();
 }
 
 // ===================== 统一图片下载入口 =====================
-void BingWallpaperSetter::downloadImage(const QString &imageUrl, const QString &imageDate, const QString &imageTitle, const QString &imageCopyright) {
+void BingWallpaperSetter::downloadImage(const QString &imageUrl, const QString &imageDate,
+                                        const QString &imageTitle, const QString &imageCopyright) {
     QString safeCopyright = sanitizeFileNamePart(imageCopyright);
     if (safeCopyright.isEmpty()) {
         safeCopyright = QString::number(QDateTime::currentMSecsSinceEpoch());
@@ -295,10 +340,11 @@ void BingWallpaperSetter::downloadImage(const QString &imageUrl, const QString &
     QNetworkRequest request;
     request.setUrl(QUrl(imageUrl));
     applyBrowserHeaders(request);
-
     m_currentReply = m_networkManager->get(request);
-    connect(m_currentReply, &QNetworkReply::finished, this, &BingWallpaperSetter::onImageDownloadFinished);
-    connect(m_currentReply, &QNetworkReply::downloadProgress, this, &BingWallpaperSetter::onDownloadProgress);
+    connect(m_currentReply, &QNetworkReply::finished,
+            this, &BingWallpaperSetter::onImageDownloadFinished);
+    connect(m_currentReply, &QNetworkReply::downloadProgress,
+            this, &BingWallpaperSetter::onDownloadProgress);
 }
 
 void BingWallpaperSetter::onDownloadProgress(qint64 bytesReceived, qint64 bytesTotal) {
@@ -330,7 +376,6 @@ void BingWallpaperSetter::onImageDownloadFinished() {
         emit downloadFinished(false, "保存壁纸失败", m_currentOffset);
         return;
     }
-
     file.write(imageData);
     file.close();
     qDebug() << "壁纸已保存到:" << m_currentWallpaperPath;
@@ -349,7 +394,6 @@ void BingWallpaperSetter::cleanupOldWallpapers(int keepDays) {
     QStringList filters;
     filters << "bing_wallpaper_*.jpg";
     QFileInfoList fileList = dir.entryInfoList(filters, QDir::Files, QDir::Name);
-
     if (fileList.size() > keepDays) {
         for (int i = 0; i < fileList.size() - keepDays; ++i) {
             QFile::remove(fileList[i].absoluteFilePath());
@@ -360,7 +404,6 @@ void BingWallpaperSetter::cleanupOldWallpapers(int keepDays) {
 
 QString BingWallpaperSetter::detectDesktopEnvironment() {
     QString desktop = qEnvironmentVariable("XDG_CURRENT_DESKTOP").toLower();
-
     if (desktop.contains("gnome") || desktop.contains("ubuntu")) {
         return "gnome";
     } else if (desktop.contains("kde") || desktop.contains("plasma")) {
@@ -368,13 +411,11 @@ QString BingWallpaperSetter::detectDesktopEnvironment() {
     } else if (desktop.contains("ukui")) {
         return "ukui";
     }
-
     return "unknown";
 }
 
 bool BingWallpaperSetter::setWallpaperGnome(const QString &imagePath) {
     QString fileUri = "file://" + imagePath;
-
     QProcess process;
     process.start("gsettings", QStringList() << "set" << "org.gnome.desktop.background"
                   << "picture-uri" << fileUri);
@@ -382,19 +423,16 @@ bool BingWallpaperSetter::setWallpaperGnome(const QString &imagePath) {
         qDebug() << "设置picture-uri失败";
         return false;
     }
-
     process.start("gsettings", QStringList() << "set" << "org.gnome.desktop.background"
                   << "picture-uri-dark" << fileUri);
     if (!process.waitForFinished(3000) || process.exitCode() != 0) {
         qDebug() << "设置picture-uri-dark失败";
     }
-
     process.start("gsettings", QStringList() << "set" << "org.gnome.desktop.background"
                   << "picture-options" << "zoom");
     if (!process.waitForFinished(3000) || process.exitCode() != 0) {
         qDebug() << "设置picture-options失败";
     }
-
     qDebug() << "GNOME壁纸设置成功";
     return true;
 }
@@ -417,25 +455,20 @@ bool BingWallpaperSetter::setWallpaperUkui(const QString &imagePath) {
 }
 
 bool BingWallpaperSetter::setWallpaperKde(const QString &imagePath) {
-    QString script = QString(R"(
-var allDesktops = desktops();
+    QString script = QString(R"(var allDesktops = desktops();
 for (i=0; i<allDesktops.length; i++) {
     d = allDesktops[i];
     d.wallpaperPlugin = "org.kde.image";
     d.currentConfigGroup = Array("Wallpaper", "org.kde.image", "General");
     d.writeConfig("Image", "file://%1");
-}
-)").arg(imagePath);
-
+})").arg(imagePath);
     QProcess process;
     process.start("qdbus", QStringList() << "org.kde.plasmashell" << "/PlasmaShell"
                   << "org.kde.PlasmaShell.evaluateScript" << script);
-
     if (!process.waitForFinished(5000) || process.exitCode() != 0) {
         qDebug() << "设置KDE壁纸失败";
         return false;
     }
-
     qDebug() << "KDE壁纸设置成功";
     return true;
 }
@@ -445,10 +478,8 @@ bool BingWallpaperSetter::setWallpaper(const QString &imagePath) {
         qDebug() << "壁纸文件不存在:" << imagePath;
         return false;
     }
-
     QString desktop = detectDesktopEnvironment();
     qDebug() << "检测到桌面环境:" << desktop;
-
     if (desktop == "gnome") {
         return setWallpaperGnome(imagePath);
     } else if (desktop == "kde") {

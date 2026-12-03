@@ -90,7 +90,7 @@ create_deb_package() {
     SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
     PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
     PKG_NAME="bing-wallpaper-setter"
-    PKG_VERSION="2.0.0"
+    PKG_VERSION="2.1.0"
     PKG_ARCH="amd64"
     PKG_DIR="${PROJECT_ROOT}/dist/package/${PKG_NAME}_${PKG_VERSION}_${PKG_ARCH}"
     

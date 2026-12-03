@@ -565,7 +565,7 @@ void MainWindow::setupUI() {
     mainLayout->addWidget(buildSettingsCard());
     mainLayout->addWidget(buildStorageCard());
 
-    QLabel *aboutLabel = new QLabel(QString::fromUtf8("Bing 每日壁纸  ·  v2.0"), content);
+    QLabel *aboutLabel = new QLabel(QString::fromUtf8("Bing 每日壁纸  ·  v2.1"), content);
     aboutLabel->setProperty("muted", true);
     aboutLabel->setAlignment(Qt::AlignCenter);
     mainLayout->addWidget(aboutLabel);
@@ -810,8 +810,10 @@ void MainWindow::onDownloadFinished(bool success, const QString &message, int of
     m_prevButton->setEnabled(true);
     m_nextButton->setEnabled(true);
 
-    if (offset == 0) m_nextButton->setEnabled(false);
-    if (offset == 7) m_prevButton->setEnabled(false);
+    // 时间轴改为带符号偏移：0=当天，负=未来(下一张方向)，正=过去(上一张方向)。
+    // 边界由 setter 给出，越界才禁用对应按钮，当天两侧都可翻。
+    m_nextButton->setEnabled(offset > m_wallpaperSetter->futureLimit()); // 到未来尽头才禁用
+    m_prevButton->setEnabled(offset < m_wallpaperSetter->pastLimit());   // 到过去尽头才禁用
 
     m_progressBar->setVisible(false);
 
